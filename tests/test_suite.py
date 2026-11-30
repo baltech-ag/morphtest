@@ -46,17 +46,19 @@ class TestDepsetsGrouping:
 
 
 class TestBaseTestSuite:
-    def test_entry_is_first_condition(self) -> None:
+    def test_abstract_entry_is_best_fit_unless_condition(self) -> None:
         # fmt: off
         class Base(metaclass=ComponentMeta): pass
         class A(Base, abc.ABC): pass
         class A_0(A): pass
         class A_1(A): pass
+        class Suite(BaseTestSuite[A]): entry = A
         # fmt: on
 
-        assert list(map(str, BaseTestSuite(A))) == [f"{A_0}[]", f"{A_1}[]"]
-        assert list(map(str, BaseTestSuite(A.all_of))) == [f"{A_0}[]", f"{A_1}[]"]
-        assert list(map(str, BaseTestSuite(A.one_of))) == [f"{A_0}[]"]
+        assert list(map(str, Suite())) == [f"{A_0}[]"]
+        assert list(map(str, Suite(A))) == [f"{A_0}[]", f"{A_1}[]"]
+        assert list(map(str, Suite(A.all_of))) == [f"{A_0}[]", f"{A_1}[]"]
+        assert list(map(str, Suite(A.one_of))) == [f"{A_0}[]"]
 
     def test_yields_best_fit_per_all_of_group_of_every_leaf(self) -> None:
         # fmt: off
@@ -75,9 +77,10 @@ class TestBaseTestSuite:
             a: Dependency[A]
             b: Dependency[B]
         class Entry(Base): c: Dependency[C]
+        class Suite(BaseTestSuite[Entry]): entry = Entry
         # fmt: on
 
-        ts = BaseTestSuite(Entry, A, recommended_components=[B_1], group_by=[A])
+        ts = Suite(A, recommended_components=[B_1], group_by=[A])
         ts(C_0)
         with ts(C_1):
             ts(B_0, repeat=2)
@@ -99,15 +102,16 @@ class TestBaseTestSuite:
         class A_1(A): pass
         class Missing(Base, abc.ABC): pass
         class Entry(Base): a: Dependency[A]
+        class Suite(BaseTestSuite[Entry]): entry = Entry
         # fmt: on
 
         with pytest.raises(NoSolutionError) as exc_info:
-            list(BaseTestSuite(Entry, A_0, A_1))
+            list(Suite(A_0, A_1))
         assert exc_info.value.not_implemented == frozenset()
         assert exc_info.value.conflicting_conditions == {A_0.all_of, A_1.all_of}
 
         with pytest.raises(NoSolutionError) as exc_info:
-            list(BaseTestSuite(Entry, Missing))
+            list(Suite(Missing))
         assert exc_info.value.not_implemented == {Missing}
         assert exc_info.value.conflicting_conditions == {Missing.all_of}
 

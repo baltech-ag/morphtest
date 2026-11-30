@@ -15,9 +15,11 @@ from morphtest.component import (
 from morphtest.solver import ComponentSetSolver, PerEntry, SatSolver
 from morphtest.suite import (
     BaseTestSuite,
+    InvalidConditionError,
     NoSolutionError,
     TestCase,
     TestSuite,
+    UnknownComponentError,
     group_depsets_by,
 )
 
@@ -33,12 +35,14 @@ __all__ = [
     "ConditionLike",
     "ConditionsBuilder",
     "Dependency",
+    "InvalidConditionError",
     "NoSolutionError",
     "OneOf",
     "PerEntry",
     "SatSolver",
     "TestCase",
     "TestSuite",
+    "UnknownComponentError",
     "group_depsets_by",
     "if_not_overwritten",
     "mixin",

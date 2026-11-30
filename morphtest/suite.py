@@ -1,16 +1,19 @@
 import abc
 import difflib
-from collections.abc import Iterable, Iterator, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager
-from typing import ClassVar, Generic, TypedDict, TypeVar, cast
+from typing import ClassVar, Generic, TypedDict, TypeVar
 
 from morphtest.component import (
+    AllOf,
     Component,
     ComponentDependencySet,
     ComponentMeta,
     Condition,
     ConditionLike,
     ConditionsBuilder,
+    OneOf,
 )
 from morphtest.solver import ComponentSetSolver, PerEntry, SatSolver
 
@@ -95,68 +98,133 @@ class ConditionsMetadata(TypedDict, total=False):
     repeat: int
 
 
+class UnknownComponentError(LookupError):
+    """no (or more than one) component of this name, with a hint in the message"""
+
+
+class InvalidConditionError(ValueError):
+    """text which parse_condition cannot parse (unknown component or suffix)"""
+
+
+_CONDITION_SUFFIXES: dict[str, Callable[[ComponentMeta], ConditionLike]] = {
+    "": lambda component: component,
+    "all_of": AllOf,
+    "one_of": OneOf,
+}
+
+
+def _recommended_components(entry: ComponentMeta) -> Sequence[ComponentMeta]:
+    return getattr(entry, "recommended_components", ())
+
+
+def _group_by(entry: ComponentMeta) -> Sequence[ComponentMeta]:
+    return getattr(entry, "group_by", ())
+
+
 class BaseTestSuite(Generic[C]):
     """
     Tree of condition sets, which resolves to the depsets of the entry component.
 
-    The first condition is also the entry: the component that depset.build()
-    instantiates. A bare component means .all_of (fan-out over its implementations),
-    .one_of selects only the best fitting implementation.
+    Subclasses set the entry, the component that depset.build() instantiates, as class
+    variable. The entry is no condition: like every other component it resolves to the
+    best fit, unless it (or a subclass) is one of the conditions (in any position).
+    A bare component means .all_of (fan-out over its implementations), .one_of selects
+    only the best fitting implementation.
 
-        ts = BaseTestSuite(Test, Device)     # entry Test; conditions of all leafs
-        ts(Test_A)                           # leaf: Test, Device, Test_A
+        class Suite(BaseTestSuite[Test]):
+            entry = Test
+
+        ts = Suite(Device)                   # conditions of all leafs
+        ts(Test_A)                           # leaf: Device, Test_A
         with ts(Test_B):                     # node without own depsets
-            ts(Protocol_X)                   # leaf: Test, Device, Test_B, Protocol_X
-            ts(Protocol_Y, repeat=3)         # leaf: Test, Device, Test_B, Protocol_Y
+            ts(Protocol_X)                   # leaf: Device, Test_B, Protocol_X
+            ts(Protocol_Y, repeat=3)         # leaf: Device, Test_B, Protocol_Y
 
     Iterating yields the best fitting depset per AllOf group of every leaf,
     sorted by group_by and repeated `repeat` times.
     recommended_components and group_by are fixed lists or functions getting the
-    entry implementation (see ComponentSetSolver and group_depsets_by).
+    entry implementation (see ComponentSetSolver and group_depsets_by). They default
+    to the class variables of the entry implementation (empty if not defined).
     """
 
     __test__ = False  # not a pytest test class
 
+    entry: type[C]  # class variable, but ClassVar must not contain type variables
+
     def __init__(
         self,
-        entry: type[C] | Condition,
         *conditions: ConditionLike,
         repeat: int = 1,
-        recommended_components: Sequence[ComponentMeta] | PerEntry = (),
-        group_by: Sequence[ComponentMeta] | PerEntry = (),
+        recommended_components: Sequence[ComponentMeta]
+        | PerEntry = _recommended_components,
+        group_by: Sequence[ComponentMeta] | PerEntry = _group_by,
         sat_solver: SatSolver = "minisat22",
     ) -> None:
-        entry_condition = (
-            entry
-            if isinstance(entry, Condition)
-            else cast("ComponentMeta", entry).all_of
-        )
-        self._setup(
-            cast("type[C]", entry_condition.component),
-            (entry_condition, *conditions),
-            repeat=repeat,
-            recommended_components=recommended_components,
-            group_by=group_by,
-            sat_solver=sat_solver,
-        )
-
-    def _setup(  # noqa: PLR0913
-        self,
-        entry_component: type[C],
-        conditions: Sequence[ConditionLike],
-        *,
-        repeat: int,
-        recommended_components: Sequence[ComponentMeta] | PerEntry,
-        group_by: Sequence[ComponentMeta] | PerEntry,
-        sat_solver: SatSolver,
-    ) -> None:
-        self.entry_component = entry_component
+        self._solver_entry()  # raises if missing
         self.conditions_builder = ConditionsBuilder[ConditionsMetadata](
             *conditions, metadata={"repeat": repeat}
         )
         self.recommended_components = recommended_components
         self.group_by = group_by
         self.sat_solver: SatSolver = sat_solver
+
+    @classmethod
+    def _solver_entry(cls) -> type[C]:
+        if not hasattr(cls, "entry"):
+            raise TypeError(f"{cls.__name__} does not define the class variable entry")
+        return cls.entry
+
+    @classmethod
+    def components_by_name(cls) -> dict[str, list[ComponentMeta]]:
+        """all components this suite can use (reachable from its entry), by name"""
+        components: dict[str, list[ComponentMeta]] = {}
+        for component in ComponentSetSolver(cls._solver_entry()).components:
+            components.setdefault(str(component), []).append(component)
+        return components
+
+    @classmethod
+    def find_component(cls, name: str) -> ComponentMeta:
+        """the component reachable from the entry with this name"""
+        components = cls.components_by_name()
+        if name not in components:
+            close = difflib.get_close_matches(name, components, n=5)
+            hint = f" (did you mean: {', '.join(close)}?)" if close else ""
+            raise UnknownComponentError(f"unknown component {name}{hint}")
+        if len(candidates := components[name]) > 1:
+            modules = ", ".join(sorted(f"{c.__module__}.{c}" for c in candidates))
+            raise UnknownComponentError(f"ambiguous component {name}: {modules}")
+        return candidates[0]
+
+    @classmethod
+    def parse_condition(cls, text: str) -> ConditionLike:
+        """
+        `Name`, `Name.all_of` or `Name.one_of` of a component reachable from the entry
+
+        Raises InvalidConditionError for unknown components and suffixes.
+        """
+        name, _, suffix = text.partition(".")
+        if suffix not in _CONDITION_SUFFIXES:
+            raise InvalidConditionError(
+                f"unknown suffix .{suffix} in {text} (allowed: .all_of, .one_of)"
+            )
+
+        try:
+            component = cls.find_component(name)
+        except UnknownComponentError as e:
+            raise InvalidConditionError(str(e)) from e
+        return _CONDITION_SUFFIXES[suffix](component)
+
+    @classmethod
+    def condition_completions(cls, incomplete: str = "") -> list[str]:
+        """conditions (in the syntax of parse_condition) starting with incomplete"""
+        candidates = (
+            f"{name}.{suffix}" if suffix else name
+            for name in sorted(cls.components_by_name())
+            for suffix in _CONDITION_SUFFIXES
+        )
+        return [
+            candidate for candidate in candidates if candidate.startswith(incomplete)
+        ]
 
     def conditions(self) -> Iterator[tuple[set[Condition], ConditionsMetadata]]:
         yield from self.conditions_builder
@@ -170,7 +238,7 @@ class BaseTestSuite(Generic[C]):
         self, conditions: Iterable[Condition]
     ) -> Iterator[ComponentDependencySet[C]]:
         return ComponentSetSolver(
-            self.entry_component,
+            self.entry,
             conditions=conditions,
             recommended_components=self.recommended_components,
             sat_solver=self.sat_solver,
@@ -190,6 +258,34 @@ class BaseTestSuite(Generic[C]):
             depset
             for depset, repeat in group_depsets_by(all_depsets, group_by=self.group_by)
             for _ in range(repeat)
+        )
+
+    def describe(self) -> str:
+        """
+        conditions, tests and components of this suite as text
+
+        Raises NoSolutionError like iterating the suite.
+        """
+        depsets = list(self)
+        counts = Counter(
+            str(component) for depset in depsets for component in depset.components
+        )
+        return "\n".join(
+            [
+                "# CONDITIONS",
+                *(
+                    f"{', '.join(sorted(map(str, conditions)))} (repeat={metadata.get('repeat', 1)})"
+                    for conditions, metadata in self.conditions()
+                ),
+                "",
+                "# TESTS",
+                *map(str, depsets),
+                "",
+                "# COMPONENTS",
+                *(f"{name}: {count}" for name, count in sorted(counts.items())),
+                "------",
+                f"{len(depsets)} tests in this test suite",
+            ]
         )
 
     def _no_solution_error(self, conditions: set[Condition]) -> NoSolutionError:
@@ -231,44 +327,9 @@ class TestCase(Component, abc.ABC):
     def run(self) -> None: ...
 
 
-class UnknownComponentError(LookupError):
-    """no (or more than one) component of this name, with a hint in the message"""
-
-
-def components_by_name() -> dict[str, list[ComponentMeta]]:
-    """all components a TestSuite can use (reachable from TestCase), by name"""
-    components: dict[str, list[ComponentMeta]] = {}
-    for component in ComponentSetSolver(TestCase).components:
-        components.setdefault(str(component), []).append(component)
-    return components
-
-
-def find_component(name: str) -> ComponentMeta:
-    """the component reachable from TestCase with this name"""
-    components = components_by_name()
-    if name not in components:
-        close = difflib.get_close_matches(name, components, n=5)
-        hint = f" (did you mean: {', '.join(close)}?)" if close else ""
-        raise UnknownComponentError(f"unknown component {name}{hint}")
-    if len(candidates := components[name]) > 1:
-        modules = ", ".join(sorted(f"{c.__module__}.{c}" for c in candidates))
-        raise UnknownComponentError(f"ambiguous component {name}: {modules}")
-    return candidates[0]
-
-
-def _recommended_components(test_case: ComponentMeta) -> Sequence[ComponentMeta]:
-    return cast("type[TestCase]", test_case).recommended_components
-
-
-def _group_by(test_case: ComponentMeta) -> Sequence[ComponentMeta]:
-    return cast("type[TestCase]", test_case).group_by
-
-
 class TestSuite(BaseTestSuite[TestCase]):
     """
-    BaseTestSuite with TestCase as entry. Unlike BaseTestSuite, the entry is no
-    condition: like every other component, TestCase resolves to the best fit
-    unless it (or a subclass) is a condition.
+    BaseTestSuite with the entry TestCase.
 
         ts = TestSuite(TestCase, Device)     # every TestCase on every Device
         ts(TestCase_A, Protocol)             # leaf: TestCase_A on every Device x Protocol
@@ -278,20 +339,7 @@ class TestSuite(BaseTestSuite[TestCase]):
     TestCase implementation of each depset.
     """
 
-    def __init__(
-        self,
-        *conditions: ConditionLike,
-        repeat: int = 1,
-        sat_solver: SatSolver = "minisat22",
-    ) -> None:
-        self._setup(
-            TestCase,
-            conditions,
-            repeat=repeat,
-            recommended_components=_recommended_components,
-            group_by=_group_by,
-            sat_solver=sat_solver,
-        )
+    entry = TestCase
 
     def run(self) -> None:
         """builds the TestCase of every depset and calls its run()"""
