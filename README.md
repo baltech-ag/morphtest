@@ -380,10 +380,8 @@ with ts(TestCase_NeedsChip):  # node: has children, no depsets of its own
   is a condition (`TestSuite(TestCase, Device)` fans out over all test cases).
   `recommended_components` and `group_by` come from the class variables of each
   depset's `TestCase` implementation.
-- `BaseTestSuite(entry, *conditions, recommended_components=..., group_by=...)` is the
-  generic version with any entry component. The entry is also a condition (bare =
-  `.all_of`); `recommended_components` and `group_by` are fixed lists or functions
-  getting the entry implementation of a depset.
+- The order of the conditions does not matter.
+- `BaseTestSuite` is the base of `TestSuite` for suites with another entry (see below).
 - Every `ts(...)` call adds a child; `with ts(...):` nests further calls under it. Each
   **leaf** is one condition set: the union of all conditions on its path, plus its
   `repeat`.
@@ -395,6 +393,68 @@ with ts(TestCase_NeedsChip):  # node: has children, no depsets of its own
   (single conditions whose removal makes the leaf solvable).
 - `TestSuite.run()` builds the `TestCase` of every depset and calls its `run()`.
   `BaseTestSuite` has no `run()`: iterate it and `build()` the depsets yourself.
+- `describe()` returns conditions, tests and component counts as text (the output of
+  `morphtest describe`).
+
+### Suites with another entry
+
+A project with its own runner does not need `TestCase`. A subclass of `BaseTestSuite`
+sets the class variable `entry` to any component, also one of another meta root:
+
+```python
+from morphtest import BaseTestSuite, ComponentMeta
+
+
+class MyComponent(metaclass=ComponentMeta):  # own meta root
+    def __init__(self, **kwargs: object) -> None: ...
+
+
+class Session(MyComponent):
+    device: Dependency[Device]
+    recommended_components = (Device_Small,)  # optional
+    group_by = (Device,)  # optional
+
+
+class SessionSuite(BaseTestSuite[Session]):
+    entry = Session
+```
+
+Like `TestCase` in a `TestSuite`, the entry is no condition, and
+`recommended_components` and `group_by` come from the class variables of the entry
+implementation (empty if it does not define them). Arguments of the same name replace
+them: fixed lists or functions getting the entry implementation of a depset.
+
+```python
+>>> for depset in SessionSuite(Device):
+...     print(depset)
+Session[Chip=Chip_A, Device=Device_Big]
+Session[Chip=Chip_None, Device=Device_Small]
+>>> for depset in SessionSuite():
+...     print(depset)
+Session[Chip=Chip_None, Device=Device_Small]
+```
+
+The pytest plugin and `morphtest run` only support `TestSuite`; `morphtest describe`
+supports every suite.
+
+### Components and conditions by name
+
+For own command lines. These class methods of every suite class search the components
+reachable from its entry:
+
+```python
+>>> SessionSuite.find_component("Device_Big")
+Device_Big
+>>> str(SessionSuite.parse_condition("Device.one_of"))
+'Device.one_of'
+>>> SessionSuite.condition_completions("Device_B")
+['Device_Big', 'Device_Big.all_of', 'Device_Big.one_of']
+```
+
+- `find_component` raises `UnknownComponentError` (with suggestions) for unknown or
+  ambiguous names, `parse_condition` raises `InvalidConditionError` for these and for
+  unknown suffixes.
+- `components_by_name()` returns all components by name.
 
 ## Components overview (`morphtest.overview`)
 
@@ -402,6 +462,11 @@ with ts(TestCase_NeedsChip):  # node: has children, no depsets of its own
 writes an HTML page with the tree of all imported components below a meta root (roots,
 implementations, specializations, dependencies, mixins). `source_url` maps a component
 to a link (e.g. GitHub), `toggles` adds checkboxes that hide matching components.
+
+`make_source_url("https://github.com/org/repo/blob/main/{path}#L{line}", root=...)`
+creates such a `source_url`: `{path}` is relative to `root`, components outside of `root`
+get no link. Without `root`, `{path}` is relative to the working directory (absolute for
+components outside of it); without template, the links point to the local files.
 
 ## License
 

@@ -1,6 +1,7 @@
 """HTML overview of a component hierarchy (roots, implementations, specializations, dependencies, mixins)."""
 
 import html as html_lib
+import inspect
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TextIO
@@ -32,6 +33,41 @@ _STYLE = """
 
 SourceUrl = Callable[[ComponentMeta], str | None]
 Toggles = Mapping[str, Callable[[ComponentMeta], bool]]
+
+
+def make_source_url(
+    template: str | None = None, *, root: Path | str | None = None
+) -> SourceUrl:
+    """
+    Returns a source_url function which links to the source line of a component.
+
+    template: URL with {path} (relative to root) and {line}, e.g.
+        "https://github.com/org/repo/blob/main/{path}#L{line}"; default: local file links
+    root: components outside of this directory get no link. Without root, {path} is
+        relative to the working directory (absolute for components outside of it).
+    """
+
+    def source_url(component: ComponentMeta) -> str | None:
+        try:
+            source_file = inspect.getsourcefile(component)
+            _, line_idx = inspect.findsource(component)
+        except (OSError, TypeError):
+            return None
+        if source_file is None:
+            return None
+
+        path = Path(source_file).resolve()
+        line = line_idx + 1
+        if template is None:
+            return f"{path.as_uri()}#L{line}"
+        base = (Path.cwd() if root is None else Path(root)).resolve()
+        if path.is_relative_to(base):
+            path = path.relative_to(base)
+        elif root is not None:
+            return None
+        return template.format(path=path.as_posix(), line=line)
+
+    return source_url
 
 
 class _OverviewWriter:

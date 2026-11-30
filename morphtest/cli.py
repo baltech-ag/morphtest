@@ -2,37 +2,26 @@
 
 import importlib
 import importlib.util
-import inspect
 import os
 import sys
 import tempfile
 import webbrowser
-from collections import Counter
-from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import Annotated, NoReturn
 
 import typer
 
-from morphtest.component import (
-    AllOf,
-    ComponentDependencySet,
-    ComponentMeta,
-    ConditionLike,
-    OneOf,
-)
-from morphtest.overview import save_components_overview
+from morphtest.overview import make_source_url, save_components_overview
 from morphtest.solver import ComponentSetSolver
 from morphtest.suite import (
     BaseTestSuite,
+    InvalidConditionError,
     NoSolutionError,
     TestCase,
     TestSuite,
-    UnknownComponentError,
-    components_by_name,
-    find_component,
 )
 
 EXIT_USAGE_ERROR = 2
@@ -46,14 +35,14 @@ app = typer.Typer(
 
 
 class CliError(Exception):
-    """setup error (unknown target/component, missing ts, ...), reported without traceback"""
+    """setup error (unknown target, missing ts, ...), reported without traceback"""
 
 
 @contextmanager
 def _report_errors() -> Generator[None]:
     try:
         yield
-    except (CliError, NoSolutionError) as e:
+    except (CliError, InvalidConditionError, NoSolutionError) as e:
         _fail(str(e))
 
 
@@ -107,28 +96,7 @@ def _load_file(path: Path) -> ModuleType:
     return module
 
 
-# --- conditions --------------------------------------------------------------
-
-_SUFFIXES: dict[str, Callable[[ComponentMeta], ConditionLike]] = {
-    "": lambda component: component,
-    "all_of": AllOf,
-    "one_of": OneOf,
-}
-
-
-def parse_condition(text: str) -> ConditionLike:
-    """`Name`, `Name.all_of` or `Name.one_of`"""
-    name, _, suffix = text.partition(".")
-    if suffix not in _SUFFIXES:
-        raise CliError(
-            f"unknown suffix .{suffix} in {text} (allowed: .all_of, .one_of)"
-        )
-
-    try:
-        component = find_component(name)
-    except UnknownComponentError as e:
-        raise CliError(str(e)) from e
-    return _SUFFIXES[suffix](component)
+# --- completion --------------------------------------------------------------
 
 
 def condition_completions(target: str, incomplete: str) -> list[str]:
@@ -137,12 +105,7 @@ def condition_completions(target: str, incomplete: str) -> list[str]:
         load_target(target)
     except Exception:  # noqa: BLE001 completion must never fail
         return []
-    candidates = (
-        f"{name}.{suffix}" if suffix else name
-        for name in sorted(components_by_name())
-        for suffix in _SUFFIXES
-    )
-    return [candidate for candidate in candidates if candidate.startswith(incomplete)]
+    return TestSuite.condition_completions(incomplete)
 
 
 def _complete_conditions(ctx: typer.Context, incomplete: str) -> list[str]:
@@ -176,7 +139,7 @@ def run(
     """Runs TestSuite(*CONDITIONS) over the components of TARGET."""
     with _report_errors():
         load_target(target)
-        suite = TestSuite(*(parse_condition(c) for c in conditions or ()))
+        suite = TestSuite(*(TestSuite.parse_condition(c) for c in conditions or ()))
         depsets = list(suite)
 
     for idx, depset in enumerate(depsets, start=1):
@@ -192,47 +155,8 @@ def describe(target: TargetArgument) -> None:
         suite = getattr(load_target(target), "ts", None)
         if not isinstance(suite, BaseTestSuite):
             raise CliError(f"{target} defines no test suite `ts`")
-        depsets: Sequence[ComponentDependencySet[object]] = list(suite)
-
-    typer.echo("# CONDITIONS")
-    for conditions, metadata in suite.conditions():
-        typer.echo(
-            f"{', '.join(sorted(map(str, conditions)))} (repeat={metadata.get('repeat', 1)})"
-        )
-
-    typer.echo("\n# TESTS")
-    for depset in depsets:
-        typer.echo(str(depset))
-
-    typer.echo("\n# COMPONENTS")
-    counts = Counter(
-        str(component) for depset in depsets for component in depset.components
-    )
-    for name, count in sorted(counts.items()):
-        typer.echo(f"{name}: {count}")
-    typer.echo("------")
-    typer.echo(f"{len(depsets)} tests in this test suite")
-
-
-def _source_url(template: str | None) -> Callable[[ComponentMeta], str | None]:
-    def url(component: ComponentMeta) -> str | None:
-        try:
-            source_file = inspect.getsourcefile(component)
-            _, line_idx = inspect.findsource(component)
-        except (OSError, TypeError):
-            return None
-        if source_file is None:
-            return None
-
-        path = Path(source_file).resolve()
-        line = line_idx + 1
-        if template is None:
-            return f"{path.as_uri()}#L{line}"
-        with suppress(ValueError):  # outside of the working directory: absolute
-            path = path.relative_to(Path.cwd())
-        return template.format(path=path.as_posix(), line=line)
-
-    return url
+        description = suite.describe()
+    typer.echo(description)
 
 
 @app.command()
@@ -269,7 +193,10 @@ def overview(
         path = output
 
     save_components_overview(
-        path, roots=roots, entry_component=TestCase, source_url=_source_url(source_url)
+        path,
+        roots=roots,
+        entry_component=TestCase,
+        source_url=make_source_url(source_url),
     )
     if output is None:
         webbrowser.open(path.resolve().as_uri())

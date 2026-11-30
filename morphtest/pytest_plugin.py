@@ -13,13 +13,7 @@ import pytest
 from _pytest._code import Code, Traceback
 
 from morphtest.component import ComponentDependencySet
-from morphtest.suite import (
-    NoSolutionError,
-    TestCase,
-    TestSuite,
-    UnknownComponentError,
-    find_component,
-)
+from morphtest.suite import NoSolutionError, TestCase, TestSuite, UnknownComponentError
 
 SUITE_NAME = "ts"
 
@@ -103,7 +97,7 @@ def pytest_collection_modifyitems(
         return
     try:
         # components are only known after collection (all test modules imported)
-        components = [find_component(name) for name in names]
+        components = [TestSuite.find_component(name) for name in names]
     except UnknownComponentError as e:
         raise pytest.UsageError(f"--component: {e}") from e
 
