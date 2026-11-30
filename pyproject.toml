@@ -24,7 +24,9 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "python-sat",
+  # first release with wheels for Python 3.11 to 3.14 on Linux, Windows and macOS
+  # (there are only pre-releases)
+  "python-sat>=1.8.dev30",
   "typer",
   "typing_extensions",
 ]
