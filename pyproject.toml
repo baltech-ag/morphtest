@@ -10,7 +10,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 keywords = ["testing", "pytest", "test matrix", "sat solver", "dependency injection"]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 5 - Production/Stable",
   "Framework :: Pytest",
   "Intended Audience :: Developers",
   "Operating System :: OS Independent",
